@@ -49,7 +49,7 @@ Toronto Live JSON (15min) ──→ Edge Function: ingest-live-status ──→ 
 | `locations` | 1,941 | Master anchor — all PFR locations with PostGIS coords |
 | `rinks` | 135 | Indoor + outdoor ice rinks (63 indoor, 69 outdoor, 3 stubs) |
 | `rink_live_status` | rolling 48hr | Real-time open/closed/service_alert feed |
-| `facilities` | 7,212 | Amenities per location |
+| `facilities` | 5,729 | Amenities per location |
 | `programs` | 28,812 | Registered programs (daily status refresh + weekly full ingest) |
 | `dropins` | 29,158 | Drop-in sessions — one row per session occurrence |
 | `seasons` | 1 | Auto-detected season windows (Fall 2025: Sep 2–Jun 19) |
@@ -86,6 +86,7 @@ Toronto Live JSON (15min) ──→ Edge Function: ingest-live-status ──→ 
 | `0027_dropin_alerts_add_time.sql` | Add `alert_start_time` + `alert_end_time` to `user_dropin_alerts`; update unique index to include time columns |
 | `0028_push_subscriptions.sql` | Create `user_push_subscriptions` table with RLS (endpoint UNIQUE, user-scoped) |
 | `0029_feature_flags.sql` | Create `feature_flags` table (key, enabled, label, description) with public SELECT; seed `push_notifications` flag |
+| `0030_facilities_dedupe.sql` | Drops the `dedupe_key` column/constraint if it was applied by hand (experiment abandoned — see Phase 34); no-op on a clean DB. **Applied via SQL editor** |
 
 ---
 
@@ -355,4 +356,5 @@ npx tsc --noEmit                               # Check for type errors
 | 31 | Mobile + session bug fixes: version badge click-toggle (was hover-only); bell popup fixed positioning on mobile + scroll-to-close; iOS input zoom prevented (`text-base` on mobile); date filter border clipped (`overflow-hidden`); program watchlist `useEffect([user])` fix; alert/watchlist buttons now receive `user` as prop from parent table instead of calling `useAuth()` per-row (eliminated race condition where new search rows started with `user=null`). **App version: v2.5** (merged v2.4+v2.5 notes; dropped v2.6 label) |
 | 32 | Drop-in search + ingest-ckan fixes: Fixed DropInFilterPanel search gate that blocked first click when default programs were pre-selected (leisure-all, leisure-adult); updated condition to allow search when `selectedPrograms.length > 0`. Added comprehensive error handling in ingest-ckan edge function (safe destructuring, env var validation, try/catch at top level); verified function successfully ingests data (31,389 dropins from CKAN on May 4). Confirmed cron schedule active in config.toml (`0 7 * * 0` = Sunday 7am UTC). Drop-in search now fully functional. |
 | 33 | Drop-in data refresh + UX: Investigated "drop-in search empty" report — found CKAN contains data through July 23, but our database was stale (only through June 11). Root cause: scheduled ingest-ckan hadn't run since June 11 (cron may have been skipped or failed silently). Manually triggered ingest-ckan via HTTP POST, loaded 30,270 dropins successfully. Improved empty state messaging in DropInResultsTable to explain data availability. June 12+ dates now searchable. **Note: monitor if cron continues to run reliably; consider dashboard for sync health.** |
+| 34 | Full data refresh + facilities fix: full CKAN refresh run Dec 6 2026 (locations 1,883, programs 20,102 upserted, dropins 33,844 through 2027-01-14, 102 coords, rinks 63+69). **Bug found:** `ingest-ckan` used a plain INSERT for facilities with no unique key, so every run added ~7k rows — table had grown to 111,776 rows (~5.5k unique). No CKAN field is a stable unique key (`Facility ID` is shared across facility types; `_id` is a row number that can shift), so an upsert key was abandoned; facilities is now a **snapshot replace** (insert new rows, then delete ids <= previous max, so a failed run never empties the table). Table now 5,729 rows. Migration history out of sync (remote missing 0026–0029 records, local missing several) so migration 0030 was run via SQL editor; `supabase migration repair` still pending. Edge Function triggered with the legacy anon JWT (function has JWT verification on; publishable/secret keys are not JWTs). Legacy keys retire early 2027 — migrate before then. **Open:** season detection still reports "Fall 2025". |
 | Next | n8n feedback pipeline (Phase 1 plan ready), price/fee data investigation, LinkedIn login (pending Meta App Review) |

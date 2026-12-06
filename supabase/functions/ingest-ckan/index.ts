@@ -462,7 +462,16 @@ Deno.serve(async (_req) => {
         },
       }));
 
+    // Facilities is a pure snapshot of CKAN, and no CKAN field is a stable unique key
+    // (Facility ID is shared across facility types; _id is just a row number that can
+    // shift on republish). So replace the snapshot instead of upserting: insert the new
+    // rows first, then delete the older ones, so a failed run never leaves the table empty.
     if (facilities.length > 0) {
+      const { data: maxRow, error: maxErr } = await supabase
+        .from("facilities").select("id").order("id", { ascending: false }).limit(1);
+      if (maxErr) throw new Error(`facilities max id: ${maxErr.message}`);
+      const oldMaxId = maxRow?.[0]?.id ?? 0;
+
       for (let i = 0; i < facilities.length; i += UPSERT_CHUNK) {
         const chunk = facilities.slice(i, i + UPSERT_CHUNK);
         const result = await supabase.from("facilities").insert(chunk);
@@ -470,6 +479,9 @@ Deno.serve(async (_req) => {
         const { error } = result;
         if (error) throw new Error(`facilities insert (offset ${i}): ${error.message}`);
       }
+
+      const { error: delErr } = await supabase.from("facilities").delete().lte("id", oldMaxId);
+      if (delErr) throw new Error(`facilities delete old snapshot: ${delErr.message}`);
     }
 
     // Update venue_type on locations from facility display names
