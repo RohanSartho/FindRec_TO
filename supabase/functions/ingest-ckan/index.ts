@@ -345,6 +345,9 @@ Deno.serve(async (_req) => {
       r.datastore_active && r.name?.toLowerCase().includes("registered")
     )?.id;
 
+    // Date ranges from THIS run's CKAN feed, used for season detection (step 7).
+    const feedRanges: { start: string; end: string }[] = [];
+
     if (programsResourceId) {
       let programCount = 0;
       await streamCkanResource(programsResourceId, async (batch) => {
@@ -378,6 +381,9 @@ Deno.serve(async (_req) => {
           };
         });
         await batchUpsert(supabase, "programs", programs, UPSERT_CHUNK, "course_id");
+        for (const p of programs) {
+          if (p.start_date && p.end_date) feedRanges.push({ start: p.start_date, end: p.end_date });
+        }
         programCount += programs.length;
       });
       rowCounts.programs = programCount;
@@ -506,29 +512,42 @@ Deno.serve(async (_req) => {
     rowCounts.facilities_skipped = rawFacilities.length - facilities.length;
 
     // ── 7. SEASON DETECTION ───────────────────────────────────────────────────
-    // Fetch all distinct start_date + end_date combos from programs
-    const { data: dateRanges } = await supabase
-      .from("programs")
-      .select("start_date, end_date")
-      .not("start_date", "is", null)
-      .not("end_date", "is", null);
+    // Detect from this run's feed, not the programs table: that table keeps every past
+    // season (66k rows), so min(start_date) was stuck on Sep 2025 ("Fall 2025" forever),
+    // and the unpaginated select was also silently capped at 1,000 rows.
+    // Only programs that haven't ended yet count; the most common season among them wins.
+    const todayIso = new Date().toISOString().split("T")[0];
+    const activeRanges = feedRanges.filter((r) => r.end >= todayIso);
+    const rangesForSeason = activeRanges.length > 0 ? activeRanges : feedRanges;
 
-    if (dateRanges && dateRanges.length > 0) {
-      // Find the overall min start and max end
-      const starts = dateRanges.map((r: any) => new Date(r.start_date));
-      const ends = dateRanges.map((r: any) => new Date(r.end_date));
-      const minStart = new Date(Math.min(...starts.map((d) => d.getTime())));
-      const maxEnd = new Date(Math.max(...ends.map((d) => d.getTime())));
+    const seasonOf = (iso: string) => {
+      const d = new Date(iso);
+      const m = d.getUTCMonth(); // 0-indexed
+      let label = "Winter";
+      if (m >= 2 && m <= 4) label = "Spring";
+      else if (m >= 5 && m <= 7) label = "Summer";
+      else if (m >= 8 && m <= 10) label = "Fall";
+      // Dec belongs to the Winter season that starts that month, so year is as-is.
+      return { label, name: `${label} ${d.getUTCFullYear()}` };
+    };
 
-      // Derive season label from start month
-      const month = minStart.getMonth(); // 0-indexed
-      let seasonLabel = "Winter";
-      if (month >= 2 && month <= 4) seasonLabel = "Spring";
-      else if (month >= 5 && month <= 7) seasonLabel = "Summer";
-      else if (month >= 8 && month <= 10) seasonLabel = "Fall";
+    const groups = new Map<string, { label: string; start: string; end: string; n: number }>();
+    for (const r of rangesForSeason) {
+      const { label, name } = seasonOf(r.start);
+      const g = groups.get(name);
+      if (!g) groups.set(name, { label, start: r.start, end: r.end, n: 1 });
+      else {
+        g.n++;
+        if (r.start < g.start) g.start = r.start;
+        if (r.end > g.end) g.end = r.end;
+      }
+    }
 
-      const year = minStart.getFullYear();
-      const seasonName = `${seasonLabel} ${year}`;
+    if (groups.size > 0) {
+      const [seasonName, best] = [...groups.entries()].sort((x, y) => y[1].n - x[1].n)[0];
+      const seasonLabel = best.label;
+      const minStart = new Date(best.start);
+      const maxEnd = new Date(best.end);
 
       const { data: existingSeason } = await supabase
         .from("seasons")
@@ -576,6 +595,10 @@ Deno.serve(async (_req) => {
         }
 
         rowCounts.season_name = seasonName as any;
+
+        // Existing season may not be flagged current (is_current was only set on insert).
+        await supabase.from("seasons").update({ is_current: true }).eq("id", existingSeason.id);
+        await supabase.from("seasons").update({ is_current: false }).neq("id", existingSeason.id);
       }
 
       // Backfill season_id on programs
